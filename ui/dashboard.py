@@ -3,7 +3,10 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import scrolledtext, ttk
 
+from app_logger import log_test_alert
+
 APP_VERSION = "v0.1.0"
+
 
 class SecMonitorDashboard:
     def __init__(self, root: tk.Tk, scan_callback, max_failed_logins: int = 3):
@@ -12,6 +15,8 @@ class SecMonitorDashboard:
         self.max_failed_logins = max_failed_logins
         self.refresh_interval_ms = 5000  # Auto-scan every 5 seconds
         self.expanded_groups: set[str] = set()  # Remembers which dropdowns are open
+        self.manual_alerts: list[str] = []  # Alerts triggered manually via UI button
+        self._last_alerts: list[str] = []  # Latest OS alerts from the scanner
 
         self.root.title(f"SecMonitor {APP_VERSION} - Cross-Platform Live Dashboard")
         self.root.geometry("1220x680")
@@ -43,7 +48,7 @@ class SecMonitorDashboard:
         style.map("Treeview", background=[("selected", "#45475a")])
 
     def _build_layout(self):
-        # Top Header & Live Indicator
+        # Top Header, Test Alert Button & Live Indicator
         top_frame = tk.Frame(self.root, bg="#1e1e2e")
         top_frame.pack(fill="x", padx=20, pady=(15, 8))
 
@@ -55,14 +60,30 @@ class SecMonitorDashboard:
             fg="#cdd6f4",
         ).pack(side="left")
 
+        right_header = tk.Frame(top_frame, bg="#1e1e2e")
+        right_header.pack(side="right")
+
+        tk.Button(
+            right_header,
+            text="Test Alert",
+            font=("Consolas", 9, "bold"),
+            bg="#f38ba8",
+            fg="#11111b",
+            activebackground="#eba0ac",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            command=self.trigger_test_alert,
+        ).pack(side="left", padx=(0, 12))
+
         self.live_status_var = tk.StringVar(value="● LIVE (Scanning every 5s)")
         tk.Label(
-            top_frame,
+            right_header,
             textvariable=self.live_status_var,
             font=("Consolas", 10, "bold"),
             bg="#1e1e2e",
             fg="#a6e3a1",
-        ).pack(side="right")
+        ).pack(side="left")
 
         # System Info Card
         info_frame = tk.Frame(self.root, bg="#313244", padx=15, pady=10)
@@ -176,6 +197,29 @@ class SecMonitorDashboard:
         data = self.scan_callback()
         self.root.after(0, self.update_display, data)
 
+    def trigger_test_alert(self):
+        """Triggers a simulated DANGER alert and writes it to logs/sec-monitor.log."""
+        ts = datetime.now().strftime("%H:%M:%S")
+        alert_msg = log_test_alert(f"Manual test alert at {ts}")
+        self.manual_alerts.append(alert_msg)
+        self._render_alerts(self._last_alerts)
+
+    def _render_alerts(self, alerts: list[str]):
+        self.log_box.delete(1.0, tk.END)
+        combined_alerts = list(alerts) + self.manual_alerts
+
+        if len(combined_alerts) >= self.max_failed_logins:
+            self.log_box.insert(
+                tk.END,
+                f"[WARNING] {len(combined_alerts)} failed login attempts / alerts detected!\n",
+            )
+
+        if combined_alerts:
+            for alert in combined_alerts:
+                self.log_box.insert(tk.END, f"! {alert}\n")
+        else:
+            self.log_box.insert(tk.END, "No failed login attempts found in recent logs.\n")
+
     def update_display(self, data: dict):
         now = datetime.now().strftime("%H:%M:%S")
         self.live_status_var.set(f"● LIVE | Updated: {now} (5s interval)")
@@ -227,14 +271,6 @@ class SecMonitorDashboard:
                         tags=("CHILD",),
                     )
 
-        # Refresh Intrusion Logs
-        self.log_box.delete(1.0, tk.END)
-        alerts = data["alerts"]
-        if len(alerts) >= self.max_failed_logins:
-            self.log_box.insert(tk.END, f"[WARNING] {len(alerts)} failed login attempts detected!\n")
-
-        if alerts:
-            for alert in alerts:
-                self.log_box.insert(tk.END, f"! {alert}\n")
-        else:
-            self.log_box.insert(tk.END, "No failed login attempts found in recent logs.\n")
+        # Refresh Intrusion Logs (preserving manual test alerts)
+        self._last_alerts = list(data.get("alerts", []))
+        self._render_alerts(self._last_alerts)
