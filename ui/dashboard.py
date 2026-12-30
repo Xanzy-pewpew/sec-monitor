@@ -1,150 +1,276 @@
-from __future__ import annotations
-
-from pathlib import Path
+import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from datetime import datetime
+from tkinter import scrolledtext, ttk
 
-from alert_export import DEFAULT_EXPORT_DIR, export_alerts_csv, export_alerts_json
-from alert_history import DEFAULT_LOG_PATH, read_alerts
-from app_logger import log_app_error, log_test_alert
+from app_logger import log_test_alert
+
+APP_VERSION = "v0.1.0"
 
 
-class SecurityDashboard:
-    def __init__(
-        self,
-        root: tk.Tk,
-        log_path: Path | str = DEFAULT_LOG_PATH,
-        export_dir: Path | str = DEFAULT_EXPORT_DIR,
-    ) -> None:
+class SecMonitorDashboard:
+    def __init__(self, root: tk.Tk, scan_callback, max_failed_logins: int = 3):
         self.root = root
-        self.log_path = Path(log_path)
-        self.export_dir = Path(export_dir)
+        self.scan_callback = scan_callback
+        self.max_failed_logins = max_failed_logins
+        self.refresh_interval_ms = 5000  # Auto-scan every 5 seconds
+        self.expanded_groups: set[str] = set()  # Remembers which dropdowns are open
+        self.manual_alerts: list[str] = []  # Alerts triggered manually via UI button
+        self._last_alerts: list[str] = []  # Latest OS alerts from the scanner
 
-        self.root.title("sec-monitor — Alert History & Export")
-        self.root.geometry("900x480")
+        self.root.title(f"SecMonitor {APP_VERSION} - Cross-Platform Live Dashboard")
+        self.root.geometry("1220x680")
+        self.root.configure(bg="#1e1e2e")
 
-        self.status_var = tk.StringVar(value="Redo")
-        self.filter_var = tk.StringVar(value="ALL")
+        self._configure_styles()
+        self._build_layout()
+        self._schedule_auto_scan()
 
-        self._build_ui()
-        self.refresh_alerts()
+    def _configure_styles(self):
+        """Centralized styling to easily customize the UI later."""
+        style = ttk.Style()
+        style.theme_use("clam")
 
-    def _build_ui(self) -> None:
-        top = ttk.Frame(self.root, padding=10)
-        top.pack(fill=tk.X)
-
-        ttk.Button(top, text="Test Alert", command=self.on_test_alert).pack(side=tk.LEFT)
-        ttk.Button(top, text="Uppdatera", command=self.refresh_alerts).pack(
-            side=tk.LEFT, padx=(6, 0)
+        style.configure(
+            "Treeview",
+            background="#11111b",
+            foreground="#cdd6f4",
+            fieldbackground="#11111b",
+            rowheight=28,
+            font=("Consolas", 10),
         )
-
-        ttk.Label(top, text="Filter:").pack(side=tk.LEFT, padx=(16, 4))
-        filter_combo = ttk.Combobox(
-            top,
-            textvariable=self.filter_var,
-            values=["ALL", "ERROR", "WARNING", "INFO", "TEST"],
-            state="readonly",
-            width=10,
+        style.configure(
+            "Treeview.Heading",
+            background="#313244",
+            foreground="#cdd6f4",
+            font=("Arial", 10, "bold"),
         )
-        filter_combo.pack(side=tk.LEFT)
-        filter_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_alerts())
+        style.map("Treeview", background=[("selected", "#45475a")])
 
-        ttk.Button(top, text="Exportera CSV", command=self.on_export_csv).pack(
-            side=tk.RIGHT
+    def _build_layout(self):
+        # Top Header, Test Alert Button & Live Indicator
+        top_frame = tk.Frame(self.root, bg="#1e1e2e")
+        top_frame.pack(fill="x", padx=20, pady=(15, 8))
+
+        tk.Label(
+            top_frame,
+            text="Local Security & Network Monitor",
+            font=("Arial", 16, "bold"),
+            bg="#1e1e2e",
+            fg="#cdd6f4",
+        ).pack(side="left")
+
+        right_header = tk.Frame(top_frame, bg="#1e1e2e")
+        right_header.pack(side="right")
+
+        tk.Button(
+            right_header,
+            text="Test Alert",
+            font=("Consolas", 9, "bold"),
+            bg="#f38ba8",
+            fg="#11111b",
+            activebackground="#eba0ac",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            command=self.trigger_test_alert,
+        ).pack(side="left", padx=(0, 12))
+
+        self.live_status_var = tk.StringVar(value="● LIVE (Scanning every 5s)")
+        tk.Label(
+            right_header,
+            textvariable=self.live_status_var,
+            font=("Consolas", 10, "bold"),
+            bg="#1e1e2e",
+            fg="#a6e3a1",
+        ).pack(side="left")
+
+        # System Info Card
+        info_frame = tk.Frame(self.root, bg="#313244", padx=15, pady=10)
+        info_frame.pack(fill="x", padx=20, pady=5)
+
+        self.local_ip_var = tk.StringVar(value="Local IP: Scanning...")
+        self.public_ip_var = tk.StringVar(value="Public IP: Scanning...")
+        self.firewall_var = tk.StringVar(value="Firewall: Checking...")
+
+        tk.Label(info_frame, textvariable=self.local_ip_var, font=("Consolas", 11), bg="#313244", fg="#a6e3a1").pack(anchor="w")
+        tk.Label(info_frame, textvariable=self.public_ip_var, font=("Consolas", 11), bg="#313244", fg="#89b4fa").pack(anchor="w")
+        tk.Label(info_frame, textvariable=self.firewall_var, font=("Consolas", 11), bg="#313244", fg="#f9e2af").pack(anchor="w")
+
+        # Resizable Split Container (PanedWindow) for Network Table & Intrusion Logs
+        self.paned_window = tk.PanedWindow(
+            self.root,
+            orient=tk.VERTICAL,
+            bg="#45475a",        # Color of the draggable divider bar
+            sashwidth=6,         # Thickness of the drag handle
+            sashrelief=tk.RAISED,
+            bd=0,
         )
-        ttk.Button(top, text="Exportera JSON", command=self.on_export_json).pack(
-            side=tk.RIGHT, padx=(0, 6)
-        )
+        self.paned_window.pack(fill="both", expand=True, padx=20, pady=(10, 15))
 
-        columns = ("timestamp", "level", "test", "message")
-        self.tree = ttk.Treeview(self.root, columns=columns, show="headings", height=16)
-        self.tree.heading("timestamp", text="Tid")
-        self.tree.heading("level", text="Nivå")
-        self.tree.heading("test", text="Test")
-        self.tree.heading("message", text="Meddelande")
+        # --- TOP PANE: Active External Network Connections ---
+        network_pane = tk.Frame(self.paned_window, bg="#1e1e2e")
 
-        self.tree.column("timestamp", width=170, stretch=False)
-        self.tree.column("level", width=90, stretch=False)
-        self.tree.column("test", width=65, stretch=False)
-        self.tree.column("message", width=540, stretch=True)
+        tk.Label(
+            network_pane,
+            text="Active External Network Connections (Click arrow ▸ to inspect TCP sockets | Drag bar below to resize)",
+            font=("Arial", 11, "bold"),
+            bg="#1e1e2e",
+            fg="#cdd6f4",
+        ).pack(anchor="w", pady=(0, 4))
 
-        scrollbar = ttk.Scrollbar(self.root, orient=tk.VERTICAL, command=self.tree.yview)
+        table_frame = tk.Frame(network_pane, bg="#1e1e2e")
+        table_frame.pack(fill="both", expand=True)
+
+        columns = ("time", "service", "website", "ip", "port", "status")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="tree headings")
+
+        self.tree.heading("#0", text="Application")
+        self.tree.heading("time", text="Date & Time")
+        self.tree.heading("service", text="Website / Service")
+        self.tree.heading("website", text="Hostname / Server")
+        self.tree.heading("ip", text="IP Address")
+        self.tree.heading("port", text="Port")
+        self.tree.heading("status", text="Status")
+
+        self.tree.column("#0", width=165, anchor="w")
+        self.tree.column("time", width=155, anchor="w")
+        self.tree.column("service", width=195, anchor="w")
+        self.tree.column("website", width=270, anchor="w")
+        self.tree.column("ip", width=165, anchor="w")
+        self.tree.column("port", width=65, anchor="center")
+        self.tree.column("status", width=95, anchor="center")
+
+        self.tree.tag_configure("SECURE", foreground="#a6e3a1")   # Green
+        self.tree.tag_configure("WARNING", foreground="#f9e2af")  # Yellow
+        self.tree.tag_configure("DANGER", foreground="#f38ba8")   # Red
+        self.tree.tag_configure("CHILD", foreground="#9399b2")    # Subtle gray
+
+        self.tree.bind("<<TreeviewOpen>>", self._on_row_open)
+        self.tree.bind("<<TreeviewClose>>", self._on_row_close)
+
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
 
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), pady=(0, 10))
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 10), pady=(0, 10))
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
 
-        status_bar = ttk.Label(self.root, textvariable=self.status_var, padding=(10, 4))
-        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+        # --- BOTTOM PANE: Intrusion Detection (Failed Logins) ---
+        logs_pane = tk.Frame(self.paned_window, bg="#1e1e2e")
 
-    def _get_filtered_alerts(self):
-        selected = self.filter_var.get()
-        if selected == "TEST":
-            return read_alerts(self.log_path, only_test_alerts=True)
-        if selected in {"ERROR", "WARNING", "INFO"}:
-            return read_alerts(self.log_path, levels={selected})
-        return read_alerts(self.log_path)
+        tk.Label(
+            logs_pane,
+            text="Intrusion Detection (Failed Logins)",
+            font=("Arial", 11, "bold"),
+            bg="#1e1e2e",
+            fg="#cdd6f4",
+        ).pack(anchor="w", pady=(6, 4))
 
-    def refresh_alerts(self) -> None:
-        try:
-            alerts = self._get_filtered_alerts()
-        except Exception as exc:
-            log_app_error(f"Failed to read alert history: {exc}", log_path=self.log_path)
-            self.status_var.set(f"Fel vid läsning: {exc}")
-            return
+        self.log_box = scrolledtext.ScrolledText(
+            logs_pane,
+            font=("Consolas", 9),
+            bg="#11111b",
+            fg="#cdd6f4",
+        )
+        self.log_box.pack(fill="both", expand=True)
 
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        # Add both panes to the resizable splitter with minimum heights
+        self.paned_window.add(network_pane, minsize=120, height=340)
+        self.paned_window.add(logs_pane, minsize=90, height=160)
 
-        for entry in reversed(alerts):
+    def _on_row_open(self, event):
+        selected = self.tree.focus()
+        if selected:
+            self.expanded_groups.add(selected)
+
+    def _on_row_close(self, event):
+        selected = self.tree.focus()
+        if selected in self.expanded_groups:
+            self.expanded_groups.remove(selected)
+
+    def _schedule_auto_scan(self):
+        """Triggers a background scan and schedules the next one in 5 seconds."""
+        threading.Thread(target=self._worker, daemon=True).start()
+        self.root.after(self.refresh_interval_ms, self._schedule_auto_scan)
+
+    def _worker(self):
+        data = self.scan_callback()
+        self.root.after(0, self.update_display, data)
+
+    def trigger_test_alert(self):
+        """Triggers a simulated DANGER alert and writes it to logs/sec-monitor.log."""
+        ts = datetime.now().strftime("%H:%M:%S")
+        alert_msg = log_test_alert(f"Manual test alert at {ts}")
+        self.manual_alerts.append(alert_msg)
+        self._render_alerts(self._last_alerts)
+
+    def _render_alerts(self, alerts: list[str]):
+        self.log_box.delete(1.0, tk.END)
+        combined_alerts = list(alerts) + self.manual_alerts
+
+        if len(combined_alerts) >= self.max_failed_logins:
+            self.log_box.insert(
+                tk.END,
+                f"[WARNING] {len(combined_alerts)} failed login attempts / alerts detected!\n",
+            )
+
+        if combined_alerts:
+            for alert in combined_alerts:
+                self.log_box.insert(tk.END, f"! {alert}\n")
+        else:
+            self.log_box.insert(tk.END, "No failed login attempts found in recent logs.\n")
+
+    def update_display(self, data: dict):
+        now = datetime.now().strftime("%H:%M:%S")
+        self.live_status_var.set(f"● LIVE | Updated: {now} (5s interval)")
+
+        self.local_ip_var.set(f"Local IP: {data['local_ip']}")
+        self.public_ip_var.set(f"Public IP: {data['public_ip']}")
+        self.firewall_var.set(f"Firewall: {data['firewall']}")
+
+        # Clear existing rows
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+
+        for conn in data["connections"]:
+            group_id = conn["group_id"]
+            status = conn["status"]
+            is_open = group_id in self.expanded_groups
+
             self.tree.insert(
                 "",
                 tk.END,
+                iid=group_id,
+                text=conn["app"],
+                open=is_open,
                 values=(
-                    entry.timestamp,
-                    entry.level,
-                    "JA" if entry.is_test_alert else "",
-                    entry.message,
+                    conn["time"],
+                    conn["service"],
+                    conn["website"],
+                    conn["ip"],
+                    conn["port"],
+                    status,
                 ),
+                tags=(status,),
             )
 
-        self.status_var.set(f"Visar {len(alerts)} larm från {self.log_path}")
+            if len(conn["details"]) > 1:
+                for detail in conn["details"]:
+                    self.tree.insert(
+                        group_id,
+                        tk.END,
+                        text=detail["app"],
+                        values=(
+                            detail["time"],
+                            detail["service"],
+                            detail["website"],
+                            detail["ip"],
+                            detail["port"],
+                            detail["status"],
+                        ),
+                        tags=("CHILD",),
+                    )
 
-    def on_test_alert(self) -> None:
-        try:
-            tag = log_test_alert(
-                "Simulated RDP brute force",
-                log_path=self.log_path,
-            )
-            self.refresh_alerts()
-            self.status_var.set(f"Loggade testlarm: {tag}")
-        except Exception as exc:
-            log_app_error(f"Test alert failed: {exc}", log_path=self.log_path)
-            messagebox.showerror("Fel", f"Kunde inte logga testlarm:\n{exc}")
-
-    def on_export_csv(self) -> None:
-        try:
-            alerts = self._get_filtered_alerts()
-            out = export_alerts_csv(alerts, self.export_dir / "alerts.csv")
-            self.status_var.set(f"CSV exporterad ({len(alerts)} rader) -> {out}")
-        except Exception as exc:
-            log_app_error(f"CSV export failed: {exc}", log_path=self.log_path)
-            messagebox.showerror("Exportfel", f"CSV-export misslyckades:\n{exc}")
-
-    def on_export_json(self) -> None:
-        try:
-            alerts = self._get_filtered_alerts()
-            out = export_alerts_json(alerts, self.export_dir / "alerts.json")
-            self.status_var.set(f"JSON exporterad ({len(alerts)} poster) -> {out}")
-        except Exception as exc:
-            log_app_error(f"JSON export failed: {exc}", log_path=self.log_path)
-            messagebox.showerror("Exportfel", f"JSON-export misslyckades:\n{exc}")
-
-
-def run_dashboard(
-    log_path: Path | str = DEFAULT_LOG_PATH,
-    export_dir: Path | str = DEFAULT_EXPORT_DIR,
-) -> None:
-    root = tk.Tk()
-    SecurityDashboard(root, log_path=log_path, export_dir=export_dir)
-    root.mainloop()
+        # Refresh Intrusion Logs (preserving manual test alerts)
+        self._last_alerts = list(data.get("alerts", []))
+        self._render_alerts(self._last_alerts)
